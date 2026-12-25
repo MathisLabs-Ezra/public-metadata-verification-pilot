@@ -27,7 +27,7 @@ jobs:
           [[ "${GITHUB_EVENT_NAME:-}" == workflow_dispatch ]]
           [[ "${GITHUB_RUN_ATTEMPT:-}" == 1 ]]
           [[ "$PUBLIC_REPO" == true ]]
-          [[ "$GITHUB_REPOSITORY" =~ ^[A-Za-z0-9-]+/public-metadata-verification-pilot$ ]]
+          [[ "$GITHUB_REPOSITORY" == MathisLabs-Ezra/public-metadata-verification-pilot ]]
           [[ "$REVIEWED_COMMIT" =~ ^[a-f0-9]{40}$ && "$GITHUB_SHA" == "$REVIEWED_COMMIT" && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
           [[ "${RUNNER_OS:-}" == Linux && "${RUNNER_ARCH:-}" == X64 ]]
           [[ "${ImageOS:-}" == ubuntu24 && "${ImageVersion:-}" =~ ^[0-9.]+$ ]]
@@ -35,9 +35,9 @@ jobs:
           [[ "$(date -u +%Y)" == 2026 && "$(date -u +%m)" == 12 && "$(date -u +%d)" -ge 25 ]]
           grep -qx 'VERSION_ID="24.04"' /etc/os-release
           printf 'RUN %s COMMIT %s IMAGE %s %s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" "$ImageOS" "$ImageVersion"
-          printf 'SYSTEMD '; /usr/bin/systemd --version | head -n 1
-          test "$(ps -p 1 -o comm=)" = systemd
-          sudo -n true
+          test -x /usr/bin/setpriv && test -x /usr/bin/sudo
+          test "$(id -u nobody)" != 0 && test "$(id -u nobody)" != "$(id -u)"
+          test "$(id -gn nobody)" = nogroup
           test -f /usr/bin/gpg && test ! -L /usr/bin/gpg
           pkg_owner="$(dpkg-query -S /usr/bin/gpg)"
           [[ "$pkg_owner" == 'gpg: /usr/bin/gpg' || "$pkg_owner" == 'gpg:amd64: /usr/bin/gpg' ]]
@@ -50,11 +50,8 @@ jobs:
           gpg_hash="$(sha256sum /usr/bin/gpg | cut -d ' ' -f 1)"
           [[ "$gpg_hash" =~ ^[a-f0-9]{64}$ ]]
           printf 'GPG_SHA256 %s\n' "$gpg_hash"
-          outer_net="$(readlink /proc/self/ns/net)"
-          outer_uid="$(id -u)"
-          outer_pid="$$"
-          test -d "/proc/$outer_pid"
-          stage="$(mktemp -d)"
+          runner_uid="$(id -u)"
+          stage="$(mktemp -d /tmp/public-metadata-stage.XXXXXXXX)"
           mkdir "$stage/public"
           total=0
           stage_file() {
@@ -66,7 +63,7 @@ jobs:
             total=$((total+size))
             [[ "$total" -lt 2097152 ]]
           }
-          stage_file verify_public.py 16898 8b1678708f33eb485126e41c0bad209676f7157168509ca59835a7f85bffef86
+          stage_file verify_public.py 15545 407540a981e297d30a01be060145043c33e2c72882a20ba23923f3f0c35a38d7
           stage_file public/archive_public.asc 4747 85309b698b7bdac6f21de64aa1eaa998470bbd9c8c853ea274d0c27a95013210
           stage_file public/cd_public.asc 64965 337fa0013bb263aebcef98fa7b7af18e186d89565a5019f7295beb42ebee5290
           stage_file public/iso_SHA256SUMS 5694 f1a65b3e76fe1fab50373db6102412f282bbec87fcc4e49450144ac2466cb621
@@ -75,62 +72,43 @@ jobs:
           stage_file public/noble-updates_InRelease 126125 41b3fd829196f3fee684cc2689363336f3fec005190dc96807f97c40d784fcf5
           stage_file public/noble_InRelease 255850 cdb2f31d809f589719a53c6ad15f255b27569c4059542ada282aaa21b8e164b0
           printf 'PUBLIC_STAGING_BYTES %s\n' "$total"
-          for path in /opt/public-metadata-pilot /var/lib/public-metadata-pilot /var/log/public-metadata-pilot.out /var/log/public-metadata-pilot.err /home/runner/public-metadata-pilot-canary /run/public-metadata-pilot-canary /var/tmp/public-metadata-pilot-canary; do
-            sudo -n test ! -e "$path"
-            sudo -n test ! -L "$path"
-          done
-          sudo -n install -d -o root -g root -m 0755 /opt/public-metadata-pilot/public
-          sudo -n install -o root -g root -m 0644 "$stage/verify_public.py" /opt/public-metadata-pilot/verify_public.py
-          printf '%s  %s\n' "8b1678708f33eb485126e41c0bad209676f7157168509ca59835a7f85bffef86" /opt/public-metadata-pilot/verify_public.py | sha256sum --check --strict
-          for path in "$stage"/public/*; do
-            sudo -n install -o root -g root -m 0644 "$path" "/opt/public-metadata-pilot/public/${path##*/}"
-          done
-          printf 'public synthetic control\n' > "$stage/canary"
-          sudo -n install -o root -g root -m 0644 "$stage/canary" /home/runner/public-metadata-pilot-canary
-          sudo -n install -o root -g root -m 0644 "$stage/canary" /run/public-metadata-pilot-canary
-          sudo -n install -o root -g root -m 0666 "$stage/canary" /var/tmp/public-metadata-pilot-canary
-          cmp "$stage/canary" /home/runner/public-metadata-pilot-canary
-          cmp "$stage/canary" /run/public-metadata-pilot-canary
-          cmp "$stage/canary" /var/tmp/public-metadata-pilot-canary
-          test -w /var/tmp/public-metadata-pilot-canary
-          printf 'HOST_CANARY_POSITIVE_CONTROLS_PASS\n'
-          # Standard systemd service only; no custom wrapper, unshare or kernel configuration changes.
+          # No service, namespace, firewall, container or privileged verifier.
+          chmod 0444 "$stage/verify_public.py" "$stage"/public/*
+          chmod 0555 "$stage/public" "$stage"
+          state="$(env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/sudo -n -u nobody -- /usr/bin/mktemp -d /tmp/public-metadata-state.XXXXXXXX)"
+          [[ "$state" =~ ^/tmp/public-metadata-state\.[A-Za-z0-9]{8}$ ]]
+          logs="$(mktemp -d /tmp/public-metadata-logs.XXXXXXXX)"
           rc=0
-          sudo -n systemd-run --unit=public-metadata-pilot --wait --collect --quiet \
-            --property=Type=exec --property=DynamicUser=yes --property=StateDirectory=public-metadata-pilot \
-            --property=StateDirectoryMode=0700 --property=PrivateNetwork=yes --property=PrivateTmp=yes \
-            --property=PrivateDevices=yes --property=ProtectSystem=strict --property=ProtectHome=yes \
-            --property=InaccessiblePaths='/run /mnt -/media -/srv -/var/lib/docker -/var/lib/containerd' --property=ProtectProc=invisible --property=NoNewPrivileges=yes --property=CapabilityBoundingSet= \
-            --property=RestrictAddressFamilies='AF_UNIX AF_INET AF_INET6' --property=RestrictSUIDSGID=yes \
-            --property=ProtectKernelTunables=yes --property=ProtectKernelModules=yes --property=ProtectControlGroups=yes \
-            --property=KillMode=control-group --property=RuntimeMaxSec=180 --property=TimeoutStopSec=5 \
-            --property=TasksMax=32 --property=MemoryMax=256M --property=LimitFSIZE=2M \
-            --property=StandardInput=null --property=StandardOutput=append:/var/log/public-metadata-pilot.out \
-            --property=StandardError=append:/var/log/public-metadata-pilot.err \
-            /usr/bin/env -i PATH=/usr/bin:/bin HOME=/var/lib/public-metadata-pilot LC_ALL=C \
-            /usr/bin/python3 -I -B /opt/public-metadata-pilot/verify_public.py "$outer_net" "$outer_uid" "$outer_pid" "$gpg_hash" "$total" || rc=$?
-          printf 'SERVICE_EXIT %d PHASE_WALL_SECONDS %d\n' "$rc" "$SECONDS"
-          for path in /var/log/public-metadata-pilot.out /var/log/public-metadata-pilot.err; do
-            if sudo -n test -f "$path"; then
-              [[ "$(sudo -n stat -c %s "$path")" -le 2097152 ]]
-              sudo -n cat "$path"
-            fi
+          # Standard account switch only; clean child environment; no privilege gain on exec.
+          # Bound the verifier with conventional timeout and inherited file-size rlimit.
+          (
+            cd /tmp
+            ulimit -f 2048
+            env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/sudo -n -u nobody -- \
+              /usr/bin/env -i PATH=/usr/bin:/bin HOME="$state" LC_ALL=C \
+              /usr/bin/setpriv --no-new-privs /usr/bin/timeout --kill-after=5s 180s \
+              /usr/bin/python3 -I -B "$stage/verify_public.py" "$stage" "$state" "$runner_uid" "$gpg_hash" "$total"
+          ) </dev/null >"$logs/out" 2>"$logs/err" || rc=$?
+          printf 'VERIFIER_EXIT %d PHASE_WALL_SECONDS %d\n' "$rc" "$SECONDS"
+          for path in "$logs/out" "$logs/err"; do
+            [[ "$(stat -c %s "$path")" -le 2097152 ]]
+            cat "$path"
           done
           [[ "$rc" == 0 ]]
           # Reconcile actual terminal receipt; a process exit code alone is not a pass.
-          sudo -n cat /var/log/public-metadata-pilot.out | env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/python3 -I -B -c '
+          cat "$logs/out" | env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/python3 -I -B -c '
           import json,sys
           rows=[json.loads(x) for x in sys.stdin if x.strip()]
           events=[r["event"] for r in rows]
-          if (events.count("BOUNDARY_PASS")!=1 or events.count("GPG_RESULT")!=13 or
+          if (events.count("PUBLIC_SCOPE_PASS")!=1 or events.count("GPG_RESULT")!=13 or
               events.count("KEYRING_PASS")!=2 or events.count("WRONG_SIGNER_CONTROL_PASS")!=1 or
               events.count("NEGATIVE_CONTROL_PASS")!=3 or events.count("VERIFIED_CLEARTEXT")!=3 or
               events.count("TRUST_VERIFIED_REVIEW_PENDING")!=1 or "STOP" in events or
-              events.index("BOUNDARY_PASS")>=events.index("GPG_RESULT") or
+              events.index("PUBLIC_SCOPE_PASS")>=events.index("GPG_RESULT") or
               events[-1]!="TRUST_VERIFIED_REVIEW_PENDING"):
               raise SystemExit("STOP: receipt shape/sequence incomplete")
           print("RECEIPT_SHAPE_MATCH")
           '
           [[ "$(sha256sum /usr/bin/gpg | cut -d ' ' -f 1)" == "$gpg_hash" ]]
-          printf '%s  %s\n' "8b1678708f33eb485126e41c0bad209676f7157168509ca59835a7f85bffef86" /opt/public-metadata-pilot/verify_public.py | sha256sum --check --strict
-          printf 'HOST_POSTIMAGE_MATCH; METADATA_RESULT_REVIEW_PENDING; NO_STATION_OR_PRODUCT_ACCEPTANCE\n'
+          printf '%s  %s\n' "407540a981e297d30a01be060145043c33e2c72882a20ba23923f3f0c35a38d7" "$stage/verify_public.py" | sha256sum --check --strict
+          printf 'HOST_POSTIMAGE_MATCH; METADATA_RESULT_REVIEW_PENDING; NETWORK_ISOLATION_NOT_ENFORCED; NO_STATION_OR_PRODUCT_ACCEPTANCE\n'
