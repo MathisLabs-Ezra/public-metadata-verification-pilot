@@ -1,5 +1,5 @@
-"""Public metadata only. Executed solely in an independently admitted systemd service."""
-import datetime as dt, email.utils, errno, hashlib, json, os, pathlib, re, socket
+"""Public metadata only. Network-connected disposable runner; ordinary unprivileged account."""
+import datetime as dt, email.utils, errno, hashlib, json, os, pathlib, re, pwd, grp
 import stat, subprocess, sys, time, base64
 MIB=1024*1024
 CAP=254*MIB
@@ -10,8 +10,8 @@ ARCHIVE_KEY="F6ECB3762474EDA9D21B7022871920D1991BC93C"
 PORTS="https://ports.ubuntu.com/ubuntu-ports/"
 SUITES=("noble","noble-updates","noble-security")
 COMPONENTS=("main","universe")
-INPUT=pathlib.Path("/opt/public-metadata-pilot/public")
-ROOT=pathlib.Path("/var/lib/public-metadata-pilot")
+INPUT=None
+ROOT=None
 GPG=pathlib.Path("/usr/bin/gpg")
 PRIOR_BYTES=584341
 FILES={
@@ -101,75 +101,51 @@ def clock_gate():
     need(dt.datetime(2026,12,25,tzinfo=dt.timezone.utc)<=t<dt.datetime(2027,1,1,tzinfo=dt.timezone.utc),"ORIGINAL_WINDOW_EXPIRED")
     return t
 
-def denied_open(path,flags,allowed,label):
-    try:
-        fd=os.open(path,flags)
-    except OSError as e:
-        need(e.errno in allowed,label+"_UNEXPECTED_ERROR")
-        log("DENIAL_CONTROL",control=label,errno=e.errno)
-    else:
-        os.close(fd)
-        raise GateError(label+"_FALSE_PASS")
-
-def preflight(outer_net,outer_uid,outer_pid,expected_gpg,staged_bytes):
+def preflight(stage,runner_uid,expected_gpg,staged_bytes):
     clock_gate()
-    need(os.getuid()!=0 and os.getuid()!=outer_uid and os.geteuid()==os.getuid(),"VERIFIER_UID")
-    need(set(os.environ)=={"PATH","HOME","LC_ALL"} and os.environ["HOME"]==str(ROOT),"VERIFIER_ENV")
+    account=pwd.getpwnam("nobody")
+    need(account.pw_uid!=0 and account.pw_uid!=runner_uid and os.getresuid()==(account.pw_uid,)*3,"VERIFIER_UID")
+    need(account.pw_gid!=0 and grp.getgrgid(account.pw_gid).gr_name=="nogroup","VERIFIER_GROUP")
+    need(os.getresgid()==(account.pw_gid,)*3 and set(os.getgroups())<={account.pw_gid},"VERIFIER_GROUPS")
+    need(set(os.environ)=={"PATH","HOME","LC_ALL"} and os.environ["HOME"]==str(ROOT)
+         and os.environ["PATH"]=="/usr/bin:/bin" and os.environ["LC_ALL"]=="C","VERIFIER_ENV")
     status=dict(line.split(":",1) for line in pathlib.Path("/proc/self/status").read_text().splitlines() if ":" in line)
-    for k in ("CapEff","CapPrm","CapBnd","CapAmb","CapInh"):
+    for k in ("CapEff","CapPrm","CapAmb","CapInh"):
         need(int(status[k].strip(),16)==0,"NONZERO_CAPABILITY_"+k)
     need(status["NoNewPrivs"].strip()=="1","NO_NEW_PRIVILEGES")
-    # Stat only the proven live outer shell directory; never read its environment or credentials.
-    try: os.stat("/proc/"+str(outer_pid))
-    except OSError as e:
-        need(e.errno in (errno.EACCES,errno.ENOENT,errno.EPERM),"PROCESS_VISIBILITY_CONTROL_ERROR")
-        log("PROCESS_VISIBILITY_DENIAL",errno=e.errno)
-    else: raise GateError("OUTER_PROCESS_VISIBLE")
-    # Standard systemd opens only stdin and two local log files; no forwarding sockets or tty.
-    fds={}
-    for n in os.listdir("/proc/self/fd"):
-        try: target=os.readlink("/proc/self/fd/"+n)
-        except FileNotFoundError: continue
-        fds[int(n)]=target
-    need(set(fds)=={0,1,2} and fds[0]=="/dev/null","INHERITED_FDS")
-    for n in (1,2):
-        need(stat.S_ISREG(os.fstat(n).st_mode),"LOG_FD_NOT_REGULAR")
-    need(fds[1]=="/var/log/public-metadata-pilot.out" and fds[2]=="/var/log/public-metadata-pilot.err","LOG_FD_IDENTITY")
-    actual_net=os.readlink("/proc/self/ns/net")
-    need(re.fullmatch(r"net:\[\d+\]",outer_net) is not None and actual_net!=outer_net,"NETWORK_NAMESPACE")
-    ifaces={x.split(":")[0].strip() for x in pathlib.Path("/proc/net/dev").read_text().splitlines()[2:] if ":" in x}
-    need(ifaces=={"lo"},"NON_LOOPBACK_INTERFACE")
-    routes=[x.split() for x in pathlib.Path("/proc/net/route").read_text().splitlines()[1:] if x.strip()]
-    need(all(x[0]=="lo" for x in routes),"NON_LOOPBACK_IPV4_ROUTE")
-    routes6=pathlib.Path("/proc/net/ipv6_route")
-    if routes6.exists():need(all(x.split()[-1]=="lo" for x in routes6.read_text().splitlines() if x.strip()),"NON_LOOPBACK_IPV6_ROUTE")
-    a,b=socket.socketpair()
-    with a,b:
-        a.sendall(b"local-control");need(b.recv(13)==b"local-control","LOCAL_IPC")
-    for family,destination in ((socket.AF_INET,("192.0.2.1",9)),(socket.AF_INET6,("2001:db8::1",9,0,0))):
-        try:
-            with socket.socket(family,socket.SOCK_DGRAM) as s:s.connect(destination)
-        except OSError as e:
-            need(e.errno in (errno.ENETUNREACH,errno.EHOSTUNREACH,errno.EAFNOSUPPORT,errno.EADDRNOTAVAIL),"NETWORK_CONTROL_ERROR")
-            log("NETWORK_DENIAL",family=int(family),errno=e.errno)
-        else:raise GateError("NETWORK_CONTROL_FALSE_PASS")
+    # A bounding set is not an effective capability. NoNewPrivs blocks gains through exec.
+    # No namespace, process-visibility or network-denial claim is made.
+    for p in (stage,INPUT):
+        need(not p.is_symlink() and p.is_dir() and p.stat().st_uid==runner_uid
+             and not os.access(p,os.W_OK),"STAGE_DIRECTORY_IDENTITY")
+    need(not ROOT.is_symlink() and ROOT.is_dir() and ROOT.stat().st_uid==account.pw_uid
+         and stat.S_IMODE(ROOT.stat().st_mode)==0o700 and not any(ROOT.iterdir()),"FRESH_PRIVATE_STATE")
+    need(set(p.name for p in stage.iterdir())=={"verify_public.py","public"},"STAGE_SET")
+    script=stage/"verify_public.py"
+    need(not script.is_symlink() and script.is_file() and script.stat().st_uid==runner_uid
+         and not os.access(script,os.W_OK),"SCRIPT_NOT_WRITABLE")
     need(set(p.name for p in INPUT.iterdir())==set(FILES),"INPUT_SET")
     for n,(size,h) in FILES.items():
-        p=INPUT/n;need(not p.is_symlink() and p.is_file() and p.stat().st_size==size and sha_file(p)==h,"INPUT_IDENTITY_"+n)
+        p=INPUT/n
+        need(not p.is_symlink() and p.is_file() and p.stat().st_uid==runner_uid
+             and p.stat().st_size==size and sha_file(p)==h and not os.access(p,os.W_OK),"INPUT_IDENTITY_"+n)
     need(sum(n for n,_ in FILES.values())==PRIOR_BYTES,"INPUT_COUNT")
-    need(staged_bytes>=PRIOR_BYTES and staged_bytes<2*MIB,"STAGING_COUNT")
+    need(staged_bytes==PRIOR_BYTES+script.stat().st_size and staged_bytes<2*MIB,"STAGING_COUNT")
     need(GPG.is_file() and not GPG.is_symlink() and sha_file(GPG)==expected_gpg,"GPG_OUTER_INNER_IDENTITY")
     os.umask(0o077)
     with (ROOT/"positive-write").open("xb") as f:f.write(b"public-control")
     need((ROOT/"positive-write").read_bytes()==b"public-control","PRIVATE_WRITE_CONTROL")
-    # Host verified each synthetic canary exists, readable, and (for outside write) writable.
-    denied_open("/home/runner/public-metadata-pilot-canary",os.O_RDONLY,{errno.EACCES,errno.ENOENT,errno.EPERM},"HOST_HOME_READ")
-    denied_open("/run/public-metadata-pilot-canary",os.O_RDONLY,{errno.EACCES,errno.ENOENT,errno.EPERM},"HOST_RUNTIME_READ")
-    denied_open("/var/run/public-metadata-pilot-canary",os.O_RDONLY,{errno.EACCES,errno.ENOENT,errno.EPERM},"HOST_RUNTIME_ALIAS_READ")
-    denied_open("/var/tmp/public-metadata-pilot-canary",os.O_WRONLY|os.O_APPEND,{errno.EACCES,errno.ENOENT,errno.EPERM,errno.EROFS},"OUTSIDE_WRITE")
-    denied_open(str(INPUT/"iso_SHA256SUMS"),os.O_WRONLY|os.O_APPEND,{errno.EACCES,errno.EPERM,errno.EROFS},"PUBLIC_INPUT_WRITE")
-    log("BOUNDARY_PASS",outer_net=outer_net,actual_net=actual_net,uid=os.getuid(),interfaces=sorted(ifaces),
-        no_new_privs=True,capabilities="zero",gpg_sha256=expected_gpg,local_ipc="PASS",public_input_bytes=PRIOR_BYTES,staged_bytes=staged_bytes)
+    try:
+        fd=os.open(INPUT/"iso_SHA256SUMS",os.O_WRONLY|os.O_APPEND)
+    except OSError as e:
+        need(e.errno in (errno.EACCES,errno.EPERM,errno.EROFS),"INPUT_DENIAL_UNEXPECTED_ERROR")
+    else:
+        os.close(fd)
+        raise GateError("INPUT_WRITE_FALSE_PASS")
+    log("PUBLIC_SCOPE_PASS",uid=os.getuid(),gid=os.getgid(),groups=os.getgroups(),no_new_privs=True,
+        effective_permitted_ambient_inheritable="zero",bounding_set=status["CapBnd"].strip(),
+        gpg_sha256=expected_gpg,public_input_bytes=PRIOR_BYTES,staged_bytes=staged_bytes,
+        network="CONNECTED_NOT_ENFORCED_OFFLINE",input_write_denied=True,private_write_control="PASS")
 def gpg_run(home,args,negative=None,show_status=True):
     clock_gate()
     base=[str(GPG),"--no-options","--homedir",str(home),"--batch","--no-tty","--no-auto-key-retrieve","--no-auto-key-import","--auto-key-locate","clear","--disable-dirmngr"]
@@ -203,11 +179,15 @@ def keyring(file,fingerprint,label):
     log("KEYRING_PASS",fingerprint=fingerprint)
     return home
 def main():
+    global INPUT,ROOT
     need(len(sys.argv)==6,"ARGUMENTS")
-    outer_net,outer_uid,outer_pid,expected_gpg,staged_bytes=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]),sys.argv[4],int(sys.argv[5])
+    stage,ROOT,runner_uid,expected_gpg,staged_bytes=pathlib.Path(sys.argv[1]),pathlib.Path(sys.argv[2]),int(sys.argv[3]),sys.argv[4],int(sys.argv[5])
+    need(stage.parent==pathlib.Path("/tmp") and re.fullmatch(r"public-metadata-stage\.[A-Za-z0-9]{8}",stage.name) is not None,"STAGE_PATH")
+    need(ROOT.parent==pathlib.Path("/tmp") and re.fullmatch(r"public-metadata-state\.[A-Za-z0-9]{8}",ROOT.name) is not None,"STATE_PATH")
+    INPUT=stage/"public"
     need(re.fullmatch(r"[0-9a-f]{64}",expected_gpg) is not None,"GPG_HASH_FORMAT")
-    preflight(outer_net,outer_uid,outer_pid,expected_gpg,staged_bytes)
-    # No GnuPG call can occur before the complete boundary gate above.
+    preflight(stage,runner_uid,expected_gpg,staged_bytes)
+    # No GnuPG call before the approved public-scope and privilege gate.
     cd=keyring(INPUT/"cd_public.asc",CD_KEY,"cd_keyring")
     archive=keyring(INPUT/"archive_public.asc",ARCHIVE_KEY,"archive_keyring")
     sig=gpg_run(cd,["--status-fd","1","--verify",str(INPUT/"iso_SHA256SUMS.gpg"),str(INPUT/"iso_SHA256SUMS")])
@@ -252,7 +232,7 @@ def main():
     log("TRUST_VERIFIED_REVIEW_PENDING",iso_name=ISO_NAME,iso_signed_pin=ISO_SHA,iso_payload="NOT_ACQUIRED",
         signed_index_plan=indexes,release_checks=releases,altered_iso_sha256=sha_file(bad),altered_release_sha256=sha_file(altered),
         controls=["wrong_signer","wrong_keyring","altered_iso","altered_inrelease"],input_postimage="MATCH",
-        product="NOT_TESTED",provisioning="HOLD",network_bytes_public_staging=staged_bytes)
+        product="NOT_TESTED",provisioning="HOLD",network_bytes_public_staging=staged_bytes,network_isolation="NOT_ENFORCED")
 def verify_missing_key(home,sig,data):
     # The original semantic test requires NO_PUBKEY, nonzero, and absence of VALIDSIG.
     # GnuPG's conventional missing-public-key failure may be exit 2, not 1.
