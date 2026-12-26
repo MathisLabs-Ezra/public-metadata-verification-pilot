@@ -1,0 +1,107 @@
+name: Chrome ARM64 public metadata verification
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_commit:
+        description: "Exact independently reviewed immutable commit SHA"
+        required: true
+        type: string
+permissions: {}
+jobs:
+  public-metadata:
+    if: ${{ github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Bound Chrome public metadata verification
+        shell: bash
+        env:
+          REVIEWED_COMMIT: ${{ inputs.reviewed_commit }}
+          PUBLIC_REPO: ${{ github.event.repository.private == false && github.event.repository.visibility == 'public' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export LC_ALL=C
+          SECONDS=0
+          printf 'PHASE_STARTED %s\n' "$(date -u +%FT%TZ)"
+          [[ "${GITHUB_EVENT_NAME:-}" == workflow_dispatch ]]
+          [[ "${GITHUB_RUN_ATTEMPT:-}" == 1 ]]
+          [[ "$PUBLIC_REPO" == true ]]
+          [[ "$GITHUB_REPOSITORY" == MathisLabs-Ezra/public-metadata-verification-pilot ]]
+          [[ "$REVIEWED_COMMIT" =~ ^[a-f0-9]{40}$ && "$GITHUB_SHA" == "$REVIEWED_COMMIT" && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+          [[ "${RUNNER_OS:-}" == Linux && "${RUNNER_ARCH:-}" == X64 ]]
+          [[ "${ImageOS:-}" == ubuntu24 && "${ImageVersion:-}" =~ ^[0-9.]+$ ]]
+          [[ "$(id -un)" == runner && "$HOME" == /home/runner && "$(uname -m)" == x86_64 ]]
+          [[ "$(date -u +%Y)" == 2026 && "$(date -u +%m)" == 12 && "$(date -u +%d)" -ge 26 ]]
+          grep -qx 'VERSION_ID="24.04"' /etc/os-release
+          printf 'RUN %s COMMIT %s IMAGE %s %s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" "$ImageOS" "$ImageVersion"
+          test -x /usr/bin/setpriv && test -x /usr/bin/sudo
+          test "$(id -u nobody)" != 0 && test "$(id -u nobody)" != "$(id -u)"
+          test "$(id -gn nobody)" = nogroup
+          test -f /usr/bin/gpg && test ! -L /usr/bin/gpg
+          pkg_owner="$(dpkg-query -S /usr/bin/gpg)"
+          [[ "$pkg_owner" == 'gpg: /usr/bin/gpg' || "$pkg_owner" == 'gpg:amd64: /usr/bin/gpg' ]]
+          dpkg-query -W -f='PACKAGE ${Package} ${Version} ${Architecture}\n' gpg
+          package_checksums="$(dpkg-query --control-show gpg md5sums)"
+          test "$(printf '%s\n' "$package_checksums" | grep -cE '^[0-9a-f]{32}  ?usr/bin/gpg$')" = 1
+          integrity="$(dpkg --verify gpg)"
+          test -z "$integrity"
+          printf 'GPG_PACKAGE_DATABASE_VERIFY_NO_DIFFERENCES\n'
+          gpg_hash="$(sha256sum /usr/bin/gpg | cut -d ' ' -f 1)"
+          [[ "$gpg_hash" =~ ^[a-f0-9]{64}$ ]]
+          printf 'GPG_SHA256 %s\n' "$gpg_hash"
+          runner_uid="$(id -u)"
+          stage="$(mktemp -d /tmp/chrome-metadata-stage.XXXXXXXX)"
+          code="$(env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/curl -q --noproxy '*' --proto '=https' --silent --show-error --fail --connect-timeout 5 --max-time 12 --max-filesize 12128 --retry 0 --output "$stage/verify_chrome_public.py" --write-out '%{http_code}' -- "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$REVIEWED_COMMIT/verify_chrome_public.py")"
+          [[ "$code" == 200 && "$(stat -c %s "$stage/verify_chrome_public.py")" == 12128 ]]
+          printf '%s  %s\n' "83fc26df6705b7f75c57d9e24411de204b9885e4382d023c5ff21afa145b356c" "$stage/verify_chrome_public.py" | sha256sum --check --strict
+          chmod 0444 "$stage/verify_chrome_public.py"
+          chmod 0555 "$stage"
+          state="$(env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/sudo -n -u nobody -- /usr/bin/mktemp -d /tmp/chrome-metadata-state.XXXXXXXX)"
+          [[ "$state" =~ ^/tmp/chrome-metadata-state\.[A-Za-z0-9]{8}$ ]]
+          logs="$(mktemp -d /tmp/chrome-metadata-logs.XXXXXXXX)"
+          rc=0
+          (
+            cd /tmp
+            ulimit -f 4096
+            env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/sudo -n -u nobody -- \
+              /usr/bin/env -i PATH=/usr/bin:/bin HOME="$state" LC_ALL=C \
+              /usr/bin/setpriv --no-new-privs /usr/bin/timeout --kill-after=5s 180s \
+              /usr/bin/python3 -I -B "$stage/verify_chrome_public.py" "$stage" "$state" "$runner_uid" "$gpg_hash"
+          ) </dev/null >"$logs/out" 2>"$logs/err" || rc=$?
+          printf 'VERIFIER_EXIT %d PHASE_WALL_SECONDS %d\n' "$rc" "$SECONDS"
+          for path in "$logs/out" "$logs/err"; do
+            [[ "$(stat -c %s "$path")" -le 2097152 ]]
+            cat "$path"
+          done
+          [[ "$rc" == 0 ]]
+          /usr/bin/python3 -I -B - "$logs/out" <<'PYTHON'
+          import json,sys,hashlib,base64
+          rows=[json.loads(x) for x in open(sys.argv[1]) if x.strip()]
+          events=[r["event"] for r in rows]
+          required=["PUBLIC_SCOPE_PASS","AUTHORITY_KEY_PASS","SIGNATURE_PASS","SIGNED_INDEX_PIN","CHROME_PIN_REVIEW_PENDING"]
+          if any(events.count(k)!=1 for k in required) or [events.index(k) for k in required]!=sorted(events.index(k) for k in required) or events[-1]!=required[-1] or "STOP" in events:
+              raise SystemExit("STOP: receipt incomplete")
+          controls=[r["name"] for r in rows if r["event"]=="CONTROL_REJECTED"]
+          if sorted(controls)!=sorted(["wrong_primary","altered_release","empty_keyring","altered_index","wrong_architecture","duplicate_package"]):
+              raise SystemExit("STOP: control set")
+          metadata=[r for r in rows if r["event"]=="METADATA"]
+          names=[r["name"] for r in metadata]
+          if names not in (["key.asc","InRelease","index"],["key.asc","Release","Release.gpg","index"]):
+              raise SystemExit("STOP: metadata set")
+          for r in metadata:
+              raw=b""
+              for c in rows:
+                  if c["event"]=="EVIDENCE_CHUNK" and c["name"]==r["name"]:
+                      if c["offset"]!=len(raw): raise SystemExit("STOP: chunk offset")
+                      raw+=base64.b64decode(c["b64"],validate=True)
+              if len(raw)!=r["size"] or hashlib.sha256(raw).hexdigest()!=r["sha256"]:
+                  raise SystemExit("STOP: evidence reconstruction")
+          idx=next(r for r in rows if r["event"]=="SIGNED_INDEX_PIN")
+          if metadata[-1]["sha256"]!=idx["digest"] or metadata[-1]["size"]!=idx["size"]:
+              raise SystemExit("STOP: signed index receipt mismatch")
+          print("RECEIPT_SHAPE_AND_EVIDENCE_MATCH")
+          PYTHON
+          [[ "$(sha256sum /usr/bin/gpg | cut -d ' ' -f 1)" == "$gpg_hash" ]]
+          printf '%s  %s\n' "83fc26df6705b7f75c57d9e24411de204b9885e4382d023c5ff21afa145b356c" "$stage/verify_chrome_public.py" | sha256sum --check --strict
+          printf 'HOST_POSTIMAGE_MATCH; CHROME_PIN_REVIEW_PENDING; NETWORK_ISOLATION_NOT_ENFORCED; NO_PACKAGE_ACQUISITION_OR_STATION_ACCEPTANCE\n'
